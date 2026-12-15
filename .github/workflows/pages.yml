@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: [self-hosted]
+    runs-on: [rust-unpriv]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v6
