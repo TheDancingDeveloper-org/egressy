@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   policy:
-    runs-on: [self-hosted]
+    runs-on: ci-small
     steps:
       - uses: actions/checkout@v7
         with:
