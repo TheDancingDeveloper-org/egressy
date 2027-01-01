@@ -8,12 +8,14 @@ use std::{
 
 use anyhow::{bail, Context};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use futures_util::{Stream, StreamExt};
 use tokio::{
     process::Command,
     signal,
     sync::{watch, RwLock},
-    time::{interval, sleep},
+    time::{interval, sleep, sleep_until, Instant as Deadline},
 };
+use tokio_stream::wrappers::IntervalStream;
 use tracing::{error, info, warn};
 use zeroize::Zeroize;
 
@@ -670,9 +672,18 @@ async fn monitor_telemetry(
     }
 }
 
-/// Whether the last good pod listing is too old to keep using.
-fn pod_listing_expired(listed_at: Option<Instant>, max_stale: Duration) -> bool {
-    listed_at.is_none_or(|listed_at| listed_at.elapsed() > max_stale)
+async fn wait_for_deadline(deadline: Option<Deadline>) {
+    match deadline {
+        Some(at) => sleep_until(at).await,
+        None => futures_util::future::pending().await,
+    }
+}
+
+enum InventoryUpdate {
+    Network(anyhow::Result<crate::docker::NetworkObservation>),
+    Docker(anyhow::Result<BTreeMap<String, crate::state::ClientState>>),
+    Isolation(anyhow::Result<Vec<crate::isolation::IsolationCandidate>>),
+    Pods(anyhow::Result<KubernetesSnapshot>),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -686,65 +697,120 @@ async fn reconcile_docker(
     port_change_tx: watch::Sender<u64>,
     local_names_tx: watch::Sender<Arc<std::collections::BTreeMap<String, std::net::Ipv4Addr>>>,
 ) -> anyhow::Result<()> {
-    let mut ticker = interval(config.reconcile_interval());
-    // The last good pod listing. A failed refresh keeps it for up to
-    // kubernetes.max_stale_seconds: stale bindings can only drop a replacement
-    // pod's frames, never admit an unknown sender. Past that the listing is
-    // dropped, so deleted pods lose their clients and leases (fails closed).
-    let mut pods = KubernetesSnapshot::default();
-    let mut pods_listed_at: Option<Instant> = None;
-    let max_stale = Duration::from_secs(config.kubernetes.max_stale_seconds);
-    loop {
-        ticker.tick().await;
-        if let Some(kubernetes) = &kubernetes {
-            match kubernetes.discover().await {
-                Ok(snapshot) => {
-                    pods = snapshot;
-                    pods_listed_at = Some(Instant::now());
-                    publisher
-                        .observe(
-                            "kubernetes.discovery",
-                            CheckStatus::Healthy,
-                            Impact::Advisory,
-                            "kubernetes.discovery_fresh",
-                            "Kubernetes pod inventory is fresh",
-                            None,
-                            None,
-                        )
-                        .await;
-                }
-                Err(error) => {
-                    warn!(%error, "Kubernetes discovery failed");
-                    let expired = pod_listing_expired(pods_listed_at, max_stale);
-                    if expired {
-                        pods = KubernetesSnapshot::default();
-                    }
-                    publisher
-                        .observe(
-                            "kubernetes.discovery",
-                            CheckStatus::Degraded,
-                            Impact::Advisory,
-                            if expired { "kubernetes.discovery_expired" } else { "kubernetes.discovery_failed" },
-                            if expired {
-                                "Kubernetes pod inventory is older than kubernetes.max_stale_seconds; every pod is dropped until a listing succeeds"
-                            } else {
-                                "Kubernetes pod inventory could not be refreshed; the last listing is kept"
-                            },
-                            None,
-                            None,
-                        )
-                        .await;
-                }
-            }
-        }
-        match observer
-            .inspect_network(
+    // Keep each in-flight discovery alive across unrelated completions.
+    // A blocked Docker call must not block a pod update or its expiry.
+    let ticks = || {
+        let mut timer = interval(config.reconcile_interval());
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        IntervalStream::new(timer)
+    };
+    let network = ticks()
+        .then(|_| {
+            observer.inspect_network(
                 config.network.gateway_ip,
                 config.network.ipv6_routing().map(|ipv6| ipv6.gateway_ip),
             )
-            .await
-        {
-            Ok(network) => {
+        })
+        .map(InventoryUpdate::Network);
+    let docker = ticks()
+        .then(|_| observer.discover())
+        .map(InventoryUpdate::Docker);
+    let isolation = ticks()
+        .then(|_| observer.discover_isolation_candidates())
+        .map(InventoryUpdate::Isolation);
+    let pods = ticks()
+        .then(|_| async {
+            match &kubernetes {
+                Some(observer) => observer.discover().await,
+                None => futures_util::future::pending().await,
+            }
+        })
+        .map(InventoryUpdate::Pods);
+    let updates = futures_util::stream::select_all(vec![
+        network.boxed(),
+        docker.boxed(),
+        isolation.boxed(),
+        pods.boxed(),
+    ]);
+    reconcile_inventory(
+        &config,
+        state,
+        publisher,
+        enforcement,
+        port_change_tx,
+        local_names_tx,
+        updates,
+    )
+    .await
+}
+
+async fn reconcile_inventory(
+    config: &Config,
+    state: SharedState,
+    publisher: StatePublisher,
+    enforcement: EnforcementCoordinator,
+    port_change_tx: watch::Sender<u64>,
+    local_names_tx: watch::Sender<Arc<BTreeMap<String, Ipv4Addr>>>,
+    mut updates: impl Stream<Item = InventoryUpdate> + Unpin,
+) -> anyhow::Result<()> {
+    // Cache the sources separately, before applying any cross-source constraints.
+    // Never give old Docker isolation data a new timestamp on a pod update.
+    let mut docker_clients = None;
+    let mut docker_candidates = None;
+    let mut isolation_failed = false;
+    let mut pods = KubernetesSnapshot::default();
+    let mut expires_at = None;
+    let max_stale = Duration::from_secs(config.kubernetes.max_stale_seconds);
+    loop {
+        let update = tokio::select! {
+            biased;
+            _ = wait_for_deadline(expires_at) => {
+                expires_at = None;
+                InventoryUpdate::Pods(Err(anyhow::anyhow!("pod inventory expired")))
+            }
+            next = updates.next() => next.context("inventory stream stopped")?,
+        };
+
+        let (refresh_clients, refresh_isolation) = match update {
+            InventoryUpdate::Pods(Ok(snapshot)) => {
+                expires_at = Some(Deadline::now() + max_stale);
+                pods = snapshot;
+                publisher
+                    .observe(
+                        "kubernetes.discovery",
+                        CheckStatus::Healthy,
+                        Impact::Advisory,
+                        "kubernetes.discovery_fresh",
+                        "Kubernetes pod inventory is fresh",
+                        None,
+                        None,
+                    )
+                    .await;
+                (true, true)
+            }
+            InventoryUpdate::Pods(Err(error)) => {
+                warn!(%error, "Kubernetes discovery failed");
+                let expired = expires_at.is_none();
+                publisher.observe(
+                    "kubernetes.discovery", CheckStatus::Degraded, Impact::Advisory,
+                    if expired { "kubernetes.discovery_expired" } else { "kubernetes.discovery_failed" },
+                    if expired {
+                        "No current Kubernetes inventory is available. Pods are dropped until a listing succeeds"
+                    } else {
+                        "Kubernetes pod inventory could not be refreshed. The last listing is kept"
+                    },
+                    None, None,
+                ).await;
+                if !expired {
+                    continue;
+                }
+                let previous = std::mem::take(&mut pods);
+                (
+                    !previous.clients.is_empty(),
+                    !previous.candidates.is_empty(),
+                )
+            }
+            InventoryUpdate::Network(Ok(network)) => {
                 let matches =
                     docker_network_matches(&network, config.network.gateway_isolation.is_some());
                 publisher.observe(
@@ -801,8 +867,9 @@ async fn reconcile_docker(
                         )
                         .await;
                 }
+                continue;
             }
-            Err(error) => {
+            InventoryUpdate::Network(Err(error)) => {
                 warn!(%error, "Docker network inspection failed");
                 publisher
                     .observe(
@@ -815,11 +882,65 @@ async fn reconcile_docker(
                         None,
                     )
                     .await;
+                continue;
             }
-        }
-        match observer.discover().await {
-            Ok(mut clients) => {
-                if kubernetes.is_some() {
+            InventoryUpdate::Docker(Ok(clients)) => {
+                docker_clients = Some(clients);
+                publisher
+                    .observe(
+                        "docker.discovery",
+                        CheckStatus::Healthy,
+                        Impact::Advisory,
+                        "docker.discovery_fresh",
+                        "Docker enrollment inventory is fresh",
+                        None,
+                        None,
+                    )
+                    .await;
+                (true, false)
+            }
+            InventoryUpdate::Docker(Err(error)) => {
+                warn!(%error, "Docker discovery failed");
+                state.write().await.last_error = Some(format!("Docker discovery failed: {error}"));
+                publisher
+                    .observe(
+                        "docker.discovery",
+                        CheckStatus::Degraded,
+                        Impact::Advisory,
+                        "docker.discovery_failed",
+                        "Docker enrollment inventory could not be refreshed",
+                        None,
+                        None,
+                    )
+                    .await;
+                continue;
+            }
+            InventoryUpdate::Isolation(Ok(candidates)) => {
+                docker_candidates = Some((candidates, unix_ms()));
+                isolation_failed = false;
+                (false, true)
+            }
+            InventoryUpdate::Isolation(Err(error)) => {
+                warn!(%error, "Docker isolation inventory failed");
+                publisher
+                    .observe(
+                        "topology.client_isolation",
+                        CheckStatus::Degraded,
+                        Impact::Advisory,
+                        "isolation.inventory_unavailable",
+                        "Bridge isolation inventory could not be refreshed",
+                        None,
+                        None,
+                    )
+                    .await;
+                isolation_failed = true;
+                continue;
+            }
+        };
+        if refresh_clients {
+            // Wait for a Docker baseline so pods cannot take a Docker lease.
+            if let Some(mut clients) = docker_clients.clone() {
+                if config.kubernetes.enabled {
                     clients.extend(pods.clients.clone());
                     crate::docker::apply_port_forward_constraints(
                         &mut clients,
@@ -881,17 +1002,6 @@ async fn reconcile_docker(
                 ));
                 publisher
                     .mutate(|snapshot| snapshot.clients = clients.clone())
-                    .await;
-                publisher
-                    .observe(
-                        "docker.discovery",
-                        CheckStatus::Healthy,
-                        Impact::Advisory,
-                        "docker.discovery_fresh",
-                        "Docker enrollment inventory is fresh",
-                        None,
-                        None,
-                    )
                     .await;
                 publisher
                     .observe(
@@ -1004,24 +1114,10 @@ async fn reconcile_docker(
                     .await;
                 publisher.observe("topology.configured", CheckStatus::Healthy, Impact::Critical, "topology.config_consistent", "Configured subnet, gateway, bridge, and policy table are internally consistent", None, None).await;
             }
-            Err(error) => {
-                warn!(%error, "Docker discovery failed");
-                state.write().await.last_error = Some(format!("Docker discovery failed: {error}"));
-                publisher
-                    .observe(
-                        "docker.discovery",
-                        CheckStatus::Degraded,
-                        Impact::Advisory,
-                        "docker.discovery_failed",
-                        "Docker enrollment inventory could not be refreshed",
-                        None,
-                        None,
-                    )
-                    .await;
-            }
         }
-        match observer.discover_isolation_candidates().await {
-            Ok(mut candidates) => {
+        if refresh_isolation {
+            if let Some((docker, listed_at)) = &docker_candidates {
+                let mut candidates = docker.clone();
                 candidates.extend(pods.candidates.iter().cloned());
                 if let Some(gateway) = &config.network.gateway_isolation {
                     let discovered_mac = if gateway.mac.is_none() {
@@ -1045,7 +1141,7 @@ async fn reconcile_docker(
                     &config.network.host_bridge,
                     config.network.subnet,
                     candidates,
-                    unix_ms(),
+                    *listed_at,
                 );
                 policy.ipv6_subnet = config
                     .network
@@ -1085,6 +1181,9 @@ async fn reconcile_docker(
                         snapshot.isolation_policy = policy;
                     })
                     .await;
+                if isolation_failed {
+                    continue;
+                }
                 publisher
                     .observe(
                         "topology.client_isolation",
@@ -1110,20 +1209,6 @@ async fn reconcile_docker(
                         } else {
                             "No running IPv4 bridge participants were discovered"
                         },
-                        None,
-                        None,
-                    )
-                    .await;
-            }
-            Err(error) => {
-                warn!(%error, "Docker isolation inventory failed");
-                publisher
-                    .observe(
-                        "topology.client_isolation",
-                        CheckStatus::Degraded,
-                        Impact::Advisory,
-                        "isolation.inventory_unavailable",
-                        "Bridge isolation inventory could not be refreshed",
                         None,
                         None,
                     )
@@ -2672,15 +2757,109 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_pod_listing_expires_after_max_stale() {
-        let max_stale = Duration::from_secs(300);
-        assert!(pod_listing_expired(None, max_stale));
-        assert!(!pod_listing_expired(Some(Instant::now()), max_stale));
-        let old = Instant::now()
-            .checked_sub(Duration::from_secs(301))
+    #[tokio::test(start_paused = true)]
+    async fn pod_removal_does_not_wait_for_docker() {
+        for expired in [true, false] {
+            let mut config: Config = serde_yaml::from_str("{}").unwrap();
+            config.reconcile.apply_gateway_firewall = false;
+            config.kubernetes.enabled = true;
+            config.kubernetes.max_stale_seconds = 10;
+            let enforcement = EnforcementCoordinator::new(config.clone());
+            enforcement.enable_dnat().await;
+            let state: SharedState = Default::default();
+            let publisher = StatePublisher::new(Default::default());
+            let mut snapshots = publisher.subscribe();
+            let (changes, mut changed) = watch::channel(0);
+            let (names, dns) = watch::channel(Default::default());
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let worker = tokio::spawn({
+                let state = state.clone();
+                let enforcement = enforcement.clone();
+                async move {
+                    reconcile_inventory(
+                        &config,
+                        state,
+                        publisher,
+                        enforcement,
+                        changes,
+                        names,
+                        tokio_stream::wrappers::UnboundedReceiverStream::new(rx),
+                    )
+                    .await
+                }
+            });
+            let docker = forwarding_client("docker", "192.0.2.1", Some(6881), true, true);
+            let pod = forwarding_client("k8s-pod", "192.0.2.2", Some(6882), true, true);
+            tx.send(InventoryUpdate::Pods(Ok(KubernetesSnapshot {
+                clients: BTreeMap::from([(pod.container_id.clone(), pod.clone())]),
+                ..Default::default()
+            })))
             .unwrap();
-        assert!(pod_listing_expired(Some(old), max_stale));
+            tx.send(InventoryUpdate::Docker(Ok(BTreeMap::from([(
+                docker.container_id.clone(),
+                docker,
+            )]))))
+            .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                snapshots.wait_for(|s| s.clients.len() == 2),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            changed.borrow_and_update();
+            let target = select_port_targets(&state).await[&pod.usage_id].1.clone();
+            let dnat = (target.port, target.address, target.port);
+            assert!(enforcement
+                .set_dnat_for_target(&pod.usage_id, dnat, &target)
+                .await
+                .unwrap());
+            tx.send(InventoryUpdate::Docker(Err(anyhow::anyhow!("offline"))))
+                .unwrap();
+            tx.send(InventoryUpdate::Pods(Err(anyhow::anyhow!("offline"))))
+                .unwrap();
+            snapshots
+                .wait_for(|s| {
+                    s.checks
+                        .get("kubernetes.discovery")
+                        .is_some_and(|c| c.status == CheckStatus::Degraded)
+                })
+                .await
+                .unwrap();
+            tokio::time::advance(Duration::from_secs(9)).await;
+            assert_eq!(state.read().await.clients.len(), 2);
+            if expired {
+                tokio::time::advance(Duration::from_secs(1)).await;
+            } else {
+                tx.send(InventoryUpdate::Pods(Ok(Default::default())))
+                    .unwrap();
+            }
+            tokio::time::timeout(Duration::from_millis(100), changed.changed())
+                .await
+                .expect("pod removal must wake the lease worker without Docker")
+                .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                snapshots.wait_for(|s| s.clients.len() == 1),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(state.read().await.clients.contains_key("docker"));
+            assert!(!dns.borrow().contains_key("k8s-pod"));
+            assert!(!select_port_targets(&state)
+                .await
+                .contains_key(&pod.usage_id));
+            assert!(!enforcement
+                .set_dnat_for_target(&pod.usage_id, dnat, &target)
+                .await
+                .unwrap());
+            assert_eq!(
+                snapshots.borrow().checks["docker.discovery"].status,
+                CheckStatus::Degraded
+            );
+            worker.abort();
+        }
     }
 
     fn forwarding_client(
