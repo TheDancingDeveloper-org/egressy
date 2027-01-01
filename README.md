@@ -15,6 +15,10 @@ name.
 > console-accessible test machine first. The current release supports one Linux
 > Docker Engine host, one WireGuard tunnel, and IPv4-enrolled clients.
 
+[**Explore the dashboard demo**](https://thedancingdeveloper-org.github.io/egressy/) · [More screenshots](#dashboard-demo)
+
+[![Egressy overview showing leak protection, tunnel availability, and live traffic charts](docs/screenshots/overview.png)](https://thedancingdeveloper-org.github.io/egressy/)
+
 ## Why Egressy
 
 Many container VPN patterns place applications in the VPN container's network
@@ -228,10 +232,23 @@ and rollback.
 
 ## Dashboard demo
 
-The GitHub Pages workflow publishes the real React dashboard with an in-browser
-mock API. Demo mode never contacts a gateway and disables persistent settings
-changes. Enable Pages with GitHub Actions as its source after publishing the
-repository; the workflow reports the resulting URL.
+The [interactive demo](https://thedancingdeveloper-org.github.io/egressy/)
+runs the dashboard in your browser with sample data. It never contacts a
+gateway or saves settings. The screenshots below use the same sample data.
+
+### Clients
+
+Check which containers are running, their VPN addresses, and which network
+Docker reports as the expected default route.
+
+[![Clients showing the download client and probe on the VPN network, with routes and traffic totals](docs/screenshots/clients.png)](https://thedancingdeveloper-org.github.io/egressy/#clients)
+
+### VPN server
+
+Compare the configured WireGuard endpoint with the address in use and
+check recent latency and packet loss.
+
+[![VPN server showing an active peer, its configured and current endpoints, and round-trip times](docs/screenshots/server.png)](https://thedancingdeveloper-org.github.io/egressy/#server)
 
 ## Security notes
 
