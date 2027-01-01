@@ -8,18 +8,20 @@ updates:
       cargo:
         patterns: ["*"]
   - package-ecosystem: docker
-    directory: "/"
+    directories:
+      - "/"
+      - "/external-probe"
     schedule:
       interval: weekly
     groups:
       docker:
         patterns: ["*"]
-  - package-ecosystem: docker
-    directory: "/external-probe"
+  - package-ecosystem: docker-compose
+    directory: "/"
     schedule:
       interval: weekly
     groups:
-      docker:
+      compose:
         patterns: ["*"]
   - package-ecosystem: npm
     directory: "/ui"
