@@ -1,6 +1,6 @@
 services:
   docker-api-proxy:
-    image: haproxy:3.2-alpine@sha256:66e25cc9a8332635f4e897f7f4b1e5622c25f09f0ee23cddc6ce9bdb3a24772a
+    image: haproxy:3.5-alpine@sha256:18fa3042158162bc4864a6bd2a2f21e39eb3f3bf612ecc0733c9727c05aff3ca
     container_name: egressy-docker-api-proxy
     restart: unless-stopped
     group_add:
