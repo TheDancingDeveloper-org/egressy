@@ -587,7 +587,7 @@ egressy_dns_resolution_healthy {value}\n"
     }
 }
 
-pub async fn run(settings: Settings) -> anyhow::Result<()> {
+async fn run(settings: Settings, attempt: &mut u32) -> anyhow::Result<()> {
     let udp = Arc::new(
         UdpSocket::bind(settings.listen)
             .await
@@ -596,6 +596,20 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
     let tcp = TcpListener::bind(settings.listen)
         .await
         .context("binding TCP DNS listener")?;
+    *attempt = 0;
+    if let Some(publisher) = &settings.publisher {
+        publisher
+            .observe(
+                "dns.listener",
+                CheckStatus::Healthy,
+                Impact::Critical,
+                "dns.listener_started",
+                "UDP and TCP DNS listeners started",
+                None,
+                None,
+            )
+            .await;
+    }
     let permits = Arc::new(QueryPermits::new(
         settings.max_concurrent_queries,
         settings.max_concurrent_queries_per_client,
@@ -620,7 +634,7 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
 pub async fn supervise(settings: Settings) -> anyhow::Result<()> {
     let mut attempt = 0_u32;
     loop {
-        match run(settings.clone()).await {
+        match run(settings.clone(), &mut attempt).await {
             Ok(()) => return Ok(()),
             Err(error) => {
                 attempt = attempt.saturating_add(1);
@@ -1622,5 +1636,57 @@ mod tests {
         assert!(health
             .record(None, start + HEALTH_REPUBLISH_INTERVAL)
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn listener_recovers_after_a_temporary_tcp_bind_conflict() {
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = occupied.local_addr().unwrap();
+        let publisher = StatePublisher::new(Default::default());
+        let mut status = publisher.subscribe();
+        let settings = Settings {
+            listen: addr,
+            upstream: watch::channel(None).1,
+            timeout: Duration::from_secs(1),
+            max_concurrent_queries: 5,
+            max_concurrent_queries_per_client: None,
+            udp_attempts: 1,
+            failure_threshold: 2,
+            success_threshold: 1,
+            local_zones_enabled: false,
+            cache: None,
+            local_names: watch::channel(Default::default()).1,
+            publisher: Some(publisher),
+            upstream_interface: None,
+        };
+        let task = tokio::spawn(supervise(settings));
+        timeout(Duration::from_secs(2), status.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            status.borrow().checks["dns.listener"].status,
+            CheckStatus::Failed
+        );
+        drop(occupied);
+        timeout(Duration::from_secs(6), status.changed())
+            .await
+            .expect("a rebind must publish a new listener check")
+            .unwrap();
+        let _established = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("listener rebound");
+        task.abort();
+        let snapshot = status.borrow();
+        assert_eq!(snapshot.availability, crate::domain::Availability::Healthy);
+        let check = &snapshot.checks["dns.listener"];
+        assert_eq!(check.impact, Impact::Critical);
+        assert_eq!(check.consecutive_failures, 0);
+        assert_eq!(check.next_attempt_at_unix_ms, None);
+        assert_eq!(
+            check.status,
+            CheckStatus::Healthy,
+            "failed check after successful rebind"
+        );
     }
 }
