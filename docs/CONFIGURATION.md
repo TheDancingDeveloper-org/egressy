@@ -64,11 +64,13 @@ PostUp/PostDown commands that compete with Egressy firewall ownership.
 
 `port_forwarding.backend` is `disabled` by default. `nat_pmp` enables the
 optional backend. `gateway` is the provider service address,
-`refresh_seconds` is the renewal interval, and `lifetime_seconds` is the
-requested lease. Refresh must be shorter than lifetime. Defaults are tuned for
-the configured NAT-PMP lease. `max_leases` bounds concurrent leases from 1 to
-5. `primary_usage_id` projects one designated lease into the backward-compatible
-singular API field; when unset, a sole lease is selected automatically.
+`refresh_seconds` is the maximum renewal interval, and `lifetime_seconds` is
+the requested lease. Refresh must be positive and shorter than the requested
+lifetime. Each port renews independently at the configured interval or after
+three quarters of the shorter TCP and UDP grant, whichever comes first.
+`max_leases` bounds concurrent leases from 1 to 5. `primary_usage_id` projects
+one designated lease into the backward-compatible
+singular API field. When unset, a sole lease is selected automatically.
 
 ### `dns`
 

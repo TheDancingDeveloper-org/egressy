@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{bail, Context};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use futures_util::{Stream, StreamExt};
+use futures_util::{future::BoxFuture, stream::FuturesUnordered, Stream, StreamExt};
 use tokio::{
     process::Command,
     signal,
@@ -1736,12 +1736,94 @@ fn tunnel_dnat(mapping: natpmp::Mapping, target: &DnatTarget) -> (u16, Ipv4Addr,
     (mapping.internal_port, target.address, target.port)
 }
 
-#[derive(Clone, Debug)]
+struct Grant {
+    public_ip: Ipv4Addr,
+    mapping: natpmp::Mapping,
+    started: Deadline,
+    acquired_ms: u64,
+}
+
+impl Grant {
+    fn lifetime(&self) -> Duration {
+        Duration::from_secs(self.mapping.lifetime_seconds.into())
+    }
+
+    fn expires_at(&self) -> Deadline {
+        self.started + self.lifetime()
+    }
+}
+
 struct LeaseSlot {
     target_name: String,
     target: DnatTarget,
     assigned_external: Option<u16>,
     active_forward: Option<(u16, Ipv4Addr, u16)>,
+    refresh_at: Deadline,
+    expires_at: Option<Deadline>,
+    // Owned by the slot so removing a target drops its in-flight request.
+    request: Option<BoxFuture<'static, Result<Grant, natpmp::Error>>>,
+}
+
+impl LeaseSlot {
+    async fn next_event(
+        &mut self,
+        client: &NatPmpClient,
+        lifetime: u32,
+    ) -> Result<Grant, natpmp::Error> {
+        let request = self.request.get_or_insert_with(|| {
+            let client = client.clone();
+            let internal = self.target.port;
+            let external = self.assigned_external.unwrap_or(internal);
+            let refresh_at = self.refresh_at;
+            Box::pin(async move {
+                sleep_until(refresh_at).await;
+                let public_ip = client.external_address().await?;
+                // Count time spent waiting for both replies against the shorter
+                // grant. A delayed TCP response cannot extend the UDP lease.
+                let started = Deadline::now();
+                let acquired_ms = unix_ms();
+                let mapping =
+                    natpmp::request_symmetric_mapping(&client, internal, external, lifetime)
+                        .await?;
+                Ok(Grant {
+                    public_ip,
+                    mapping,
+                    started,
+                    acquired_ms,
+                })
+            })
+        });
+        tokio::select! {
+            biased;
+            _ = wait_for_deadline(self.expires_at) => {
+                // Withdraw the old lease now, but let its renewal finish.
+                Err(natpmp::Error::Timeout)
+            }
+            result = request => {
+                self.request = None;
+                match result {
+                    Ok(grant) if grant.expires_at() <= Deadline::now() => Err(natpmp::Error::Timeout),
+                    other => other,
+                }
+            }
+        }
+    }
+}
+
+async fn next_mapping(
+    leases: &mut BTreeMap<String, LeaseSlot>,
+    client: &NatPmpClient,
+    lifetime: u32,
+) -> (String, Result<Grant, natpmp::Error>) {
+    // Only the waits borrow the slots. The requests themselves survive when
+    // a sibling completes, or we wake to reconcile a changed target.
+    leases
+        .iter_mut()
+        .map(|(id, slot)| async move { (id.clone(), slot.next_event(client, lifetime).await) })
+        .collect::<FuturesUnordered<_>>()
+        .next()
+        .await
+        .expect("nonempty lease set")
 }
 
 async fn maintain_port_forward(
@@ -1749,7 +1831,7 @@ async fn maintain_port_forward(
     state: SharedState,
     publisher: StatePublisher,
     enforcement: EnforcementCoordinator,
-    mut port_change_rx: watch::Receiver<u64>,
+    port_change_rx: watch::Receiver<u64>,
 ) -> anyhow::Result<()> {
     if config.port_forwarding.backend == crate::config::PortForwardingBackend::Disabled {
         futures_util::future::pending::<()>().await;
@@ -1757,12 +1839,36 @@ async fn maintain_port_forward(
     }
     let client = NatPmpClient::new(config.port_forwarding.gateway)
         .bound_to(config.wireguard.interface.clone());
-    let mut leases = BTreeMap::<String, LeaseSlot>::new();
+    run_leases(
+        config,
+        state,
+        publisher,
+        enforcement,
+        port_change_rx,
+        client,
+    )
+    .await
+}
 
+async fn run_leases(
+    config: Config,
+    state: SharedState,
+    publisher: StatePublisher,
+    enforcement: EnforcementCoordinator,
+    mut port_change_rx: watch::Receiver<u64>,
+    client: NatPmpClient,
+) -> anyhow::Result<()> {
+    let mut leases = BTreeMap::<String, LeaseSlot>::new();
+    let refresh = Duration::from_secs(config.port_forwarding.refresh_seconds);
     loop {
+        reconcile_lease_targets(&state, &publisher, &enforcement, &mut leases).await?;
+        // A slow target is still a target. Choose the primary from the full
+        // inventory, never from whichever requests happened to finish first.
+        let primary =
+            select_primary_usage_id(config.port_forwarding.primary_usage_id.as_deref(), &leases)
+                .map(str::to_owned);
         if !state.read().await.tunnel.up {
             deactivate_all_forwards(
-                &config,
                 &state,
                 &publisher,
                 &enforcement,
@@ -1770,98 +1876,67 @@ async fn maintain_port_forward(
                 PortForwardPhase::Unavailable,
             )
             .await?;
-            wait_for_port_change(&mut port_change_rx, Duration::from_secs(2)).await;
+            publish_primary_forward(primary.as_deref(), &state, &publisher).await;
+            port_change_rx
+                .changed()
+                .await
+                .context("port change sender stopped")?;
             continue;
         }
-
-        reconcile_lease_targets(&config, &state, &publisher, &enforcement, &mut leases).await?;
+        publish_primary_forward(primary.as_deref(), &state, &publisher).await;
         if leases.is_empty() {
-            publish_primary_forward(&config, &state, &publisher).await;
-            wait_for_port_change(
-                &mut port_change_rx,
-                Duration::from_secs(config.port_forwarding.refresh_seconds),
-            )
-            .await;
+            wait_for_port_change(&mut port_change_rx, refresh).await;
             continue;
-        };
-        let public_ip = match client.external_address().await {
-            Ok(public_ip) => public_ip,
-            Err(error) => {
-                record_port_error(&state, None, error.to_string()).await;
-                deactivate_all_forwards(
-                    &config,
-                    &state,
-                    &publisher,
-                    &enforcement,
-                    &mut leases,
-                    PortForwardPhase::LeaseLost,
-                )
-                .await?;
-                wait_for_port_change(
-                    &mut port_change_rx,
-                    Duration::from_secs(config.port_forwarding.refresh_seconds),
-                )
-                .await;
-                continue;
-            }
-        };
-        let requests = leases
-            .iter()
-            .map(|(usage_id, slot)| {
-                let client = client.clone();
-                let usage_id = usage_id.clone();
-                let internal_port = slot.target.port;
-                let requested_external = slot.assigned_external.unwrap_or(internal_port);
-                let lifetime = config.port_forwarding.lifetime_seconds;
-                async move {
-                    (
-                        usage_id,
-                        natpmp::request_symmetric_mapping(
-                            &client,
-                            internal_port,
-                            requested_external,
-                            lifetime,
-                        )
-                        .await,
-                    )
+        }
+        loop {
+            let (usage_id, result) = tokio::select! {
+                biased;
+                changed = port_change_rx.changed() => {
+                    changed.context("port change sender stopped")?;
+                    break;
                 }
-            })
-            .collect::<Vec<_>>();
-
-        for (usage_id, result) in futures_util::future::join_all(requests).await {
+                mapping = next_mapping(&mut leases, &client, config.port_forwarding.lifetime_seconds) => mapping,
+            };
+            let slot = leases
+                .get_mut(&usage_id)
+                .expect("lease target still exists");
+            slot.refresh_at = Deadline::now() + refresh;
+            let result = match result {
+                Ok(grant) => {
+                    // The provider translates the external port before traffic
+                    // reaches wg0. Match the internal port on the tunnel.
+                    let desired = tunnel_dnat(grant.mapping, &slot.target);
+                    let applied = enforcement.dnat_is_applied(&usage_id, desired).await;
+                    if dnat_install_required(slot.active_forward, desired, applied)
+                        && !enforcement
+                            .set_dnat_for_target(&usage_id, desired, &slot.target)
+                            .await?
+                    {
+                        continue;
+                    }
+                    // Firewall reconciliation can itself outlast a short grant.
+                    if grant.expires_at() <= Deadline::now() {
+                        Err(natpmp::Error::Timeout)
+                    } else {
+                        Ok((grant, desired))
+                    }
+                }
+                Err(error) => Err(error),
+            };
             match result {
-                Ok(mapping) => {
-                    let slot = leases
-                        .get_mut(&usage_id)
-                        .expect("lease target still exists");
-                    // The provider's NAT-PMP gateway translates the public
-                    // external port to our requested internal lease key before
-                    // the packet arrives on wg0. Match that tunnel-side port;
-                    // the public external port remains the advertised status.
-                    let desired_forward = tunnel_dnat(mapping, &slot.target);
+                Ok((grant, desired)) => {
+                    let mapping = grant.mapping;
+                    let public_ip = grant.public_ip;
                     let port_changed = slot
                         .assigned_external
                         .is_some_and(|port| port != mapping.external_port);
-                    let mapping_changed =
-                        slot.active_forward != Some(desired_forward) || port_changed;
-                    let mapping_applied = enforcement
-                        .dnat_is_applied(&usage_id, desired_forward)
-                        .await;
-                    let install_required = dnat_install_required(
-                        slot.active_forward,
-                        desired_forward,
-                        mapping_applied,
-                    );
-                    let now = unix_ms();
-                    if install_required {
-                        if !enforcement
-                            .set_dnat_for_target(&usage_id, desired_forward, &slot.target)
-                            .await?
-                        {
-                            continue;
-                        }
-                        slot.active_forward = Some(desired_forward);
-                    }
+                    let mapping_changed = slot.active_forward != Some(desired) || port_changed;
+                    let now = grant.acquired_ms;
+                    slot.active_forward = Some(desired);
+                    slot.expires_at = Some(grant.expires_at());
+                    // Honor a shorter provider lifetime even when the configured
+                    // refresh interval assumes the full requested lifetime.
+                    slot.refresh_at = grant.started + refresh.min(grant.lifetime() * 3 / 4);
                     slot.assigned_external = Some(mapping.external_port);
                     state.write().await.port_forwards.insert(
                         usage_id.clone(),
@@ -1910,7 +1985,6 @@ async fn maintain_port_forward(
                 Err(error) => {
                     record_port_error(&state, Some(&usage_id), error.to_string()).await;
                     deactivate_forward_for_usage(
-                        &config,
                         &state,
                         &publisher,
                         &enforcement,
@@ -1918,19 +1992,13 @@ async fn maintain_port_forward(
                         PortForwardPhase::LeaseLost,
                     )
                     .await?;
-                    if let Some(slot) = leases.get_mut(&usage_id) {
-                        slot.active_forward = None;
-                    }
+                    slot.active_forward = None;
+                    slot.expires_at = None;
                 }
             }
+            publish_primary_forward(primary.as_deref(), &state, &publisher).await;
+            observe_installed_forwards(&publisher, &state).await;
         }
-        publish_primary_forward(&config, &state, &publisher).await;
-        observe_installed_forwards(&publisher, &state).await;
-        wait_for_port_change(
-            &mut port_change_rx,
-            Duration::from_secs(config.port_forwarding.refresh_seconds),
-        )
-        .await;
     }
 }
 
@@ -2033,7 +2101,6 @@ async fn invalidate_published_forward(
 }
 
 async fn deactivate_forward_for_usage(
-    config: &Config,
     state: &SharedState,
     publisher: &StatePublisher,
     enforcement: &EnforcementCoordinator,
@@ -2058,6 +2125,7 @@ async fn deactivate_forward_for_usage(
     let status = legacy.port_forwards.entry(usage_id.to_owned()).or_default();
     status.active = false;
     status.port = None;
+    status.expires_in_seconds = None;
     status.lease_acquired_at_unix_ms = None;
     drop(legacy);
     let now = unix_ms();
@@ -2081,12 +2149,10 @@ async fn deactivate_forward_for_usage(
             status.externally_verified = None;
         })
         .await;
-    publish_primary_forward(config, state, publisher).await;
     Ok(())
 }
 
 async fn deactivate_all_forwards(
-    config: &Config,
     state: &SharedState,
     publisher: &StatePublisher,
     enforcement: &EnforcementCoordinator,
@@ -2094,17 +2160,18 @@ async fn deactivate_all_forwards(
     phase: PortForwardPhase,
 ) -> anyhow::Result<()> {
     for usage_id in leases.keys().cloned().collect::<Vec<_>>() {
-        deactivate_forward_for_usage(config, state, publisher, enforcement, &usage_id, phase)
-            .await?;
+        deactivate_forward_for_usage(state, publisher, enforcement, &usage_id, phase).await?;
         if let Some(slot) = leases.get_mut(&usage_id) {
             slot.active_forward = None;
+            slot.expires_at = None;
+            slot.request = None;
+            slot.refresh_at = Deadline::now();
         }
     }
     Ok(())
 }
 
 async fn reconcile_lease_targets(
-    config: &Config,
     state: &SharedState,
     publisher: &StatePublisher,
     enforcement: &EnforcementCoordinator,
@@ -2118,7 +2185,6 @@ async fn reconcile_lease_targets(
         .collect::<Vec<_>>();
     for usage_id in removed {
         deactivate_forward_for_usage(
-            config,
             state,
             publisher,
             enforcement,
@@ -2140,7 +2206,6 @@ async fn reconcile_lease_targets(
             .is_some_and(|slot| slot.target != target);
         if replace {
             deactivate_forward_for_usage(
-                config,
                 state,
                 publisher,
                 enforcement,
@@ -2155,6 +2220,9 @@ async fn reconcile_lease_targets(
             target,
             assigned_external: None,
             active_forward: None,
+            request: None,
+            refresh_at: Deadline::now(),
+            expires_at: None,
         });
     }
     Ok(())
@@ -2182,23 +2250,20 @@ async fn select_port_targets(state: &SharedState) -> BTreeMap<String, (String, D
         .collect()
 }
 
-async fn publish_primary_forward(config: &Config, state: &SharedState, publisher: &StatePublisher) {
-    let (legacy_primary, primary_usage_id) = {
-        let state = state.read().await;
-        let usage_id = select_primary_usage_id(
-            config.port_forwarding.primary_usage_id.as_deref(),
-            &state.port_forwards,
-        );
-        (
-            usage_id.and_then(|id| state.port_forwards.get(id).cloned()),
-            usage_id.map(str::to_owned),
-        )
-    };
-    state.write().await.port_forward = legacy_primary.unwrap_or_default();
+async fn publish_primary_forward(
+    primary: Option<&str>,
+    state: &SharedState,
+    publisher: &StatePublisher,
+) {
+    let mut legacy = state.write().await;
+    legacy.port_forward = primary
+        .and_then(|id| legacy.port_forwards.get(id))
+        .cloned()
+        .unwrap_or_default();
+    drop(legacy);
     publisher
         .mutate(|snapshot| {
-            snapshot.port_forward = primary_usage_id
-                .as_deref()
+            snapshot.port_forward = primary
                 .and_then(|id| snapshot.port_forwards.get(id))
                 .cloned()
                 .unwrap_or_default();
@@ -2210,13 +2275,11 @@ fn select_primary_usage_id<'a, T>(
     configured: Option<&'a str>,
     leases: &'a BTreeMap<String, T>,
 ) -> Option<&'a str> {
-    configured
-        .filter(|usage_id| leases.contains_key(*usage_id))
-        .or_else(|| {
-            (leases.len() == 1)
-                .then(|| leases.keys().next().map(String::as_str))
-                .flatten()
-        })
+    match configured {
+        Some(id) => leases.contains_key(id).then_some(id),
+        None if leases.len() == 1 => leases.keys().next().map(String::as_str),
+        None => None,
+    }
 }
 
 async fn record_port_error(state: &SharedState, usage_id: Option<&str>, error: String) {
@@ -3034,6 +3097,7 @@ mod tests {
         assert_eq!(select_primary_usage_id(None, &leases), None);
         let single = [("only/client".to_owned(), 1_u8)].into();
         assert_eq!(select_primary_usage_id(None, &single), Some("only/client"));
+        assert_eq!(select_primary_usage_id(Some("missing"), &single), None);
     }
 
     #[test]
@@ -3112,6 +3176,106 @@ mod tests {
         for action in actions {
             assert!(!action.load(Ordering::SeqCst));
         }
+    }
+
+    #[tokio::test]
+    async fn short_lease_renews_and_expires_while_a_sibling_is_stalled() {
+        let gateway = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = NatPmpClient::loopback(gateway.local_addr().unwrap());
+        let mut config: Config = serde_yaml::from_str("{}").unwrap();
+        config.reconcile.apply_gateway_firewall = false;
+        config.port_forwarding.primary_usage_id = Some("test:slow".into());
+        let enforcement = EnforcementCoordinator::new(config.clone());
+        let state: SharedState = Default::default();
+        let publisher = StatePublisher::new(Default::default());
+        let mut snapshots = publisher.subscribe();
+        let (changes, rx) = watch::channel(0);
+        let clients = BTreeMap::from([
+            (
+                "fast".into(),
+                forwarding_client("fast", "192.0.2.1", Some(6881), true, true),
+            ),
+            (
+                "slow".into(),
+                forwarding_client("slow", "192.0.2.2", Some(6882), true, true),
+            ),
+        ]);
+        enforcement.reconcile_clients(&clients, true).await.unwrap();
+        enforcement.enable_dnat().await;
+        state.write().await.clients = clients;
+        state.write().await.tunnel.up = true;
+        let task = tokio::spawn(run_leases(
+            config,
+            state.clone(),
+            publisher,
+            enforcement.clone(),
+            rx,
+            client,
+        ));
+        // The slow port never replies. Give the fast port a one-second UDP
+        // grant and a much longer TCP grant, then stall its renewal too.
+        let mut granted = false;
+        let mut saw_slow = false;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut packet = [0u8; 16];
+            loop {
+                let (len, peer) = gateway.recv_from(&mut packet).await.unwrap();
+                let opcode = packet[1];
+                let mut response = [0u8; 16];
+                response[1] = opcode | 128;
+                if len == 2 {
+                    response[8..12].copy_from_slice(&[192, 0, 2, 3]);
+                    gateway.send_to(&response[..12], peer).await.unwrap();
+                    continue;
+                }
+                if packet[4..6] == 6882_u16.to_be_bytes() {
+                    saw_slow = true;
+                    continue;
+                }
+                if granted {
+                    break;
+                }
+                response[8..12].copy_from_slice(&packet[4..8]);
+                let lifetime: u32 = if opcode == 1 { 1 } else { 60 };
+                response[12..].copy_from_slice(&lifetime.to_be_bytes());
+                gateway.send_to(&response, peer).await.unwrap();
+                granted = opcode == 2;
+            }
+        })
+        .await
+        .expect("the short grant should renew before the slow mapping times out");
+        assert!(saw_slow);
+        assert!(state.read().await.port_forwards["test:fast"].active);
+        assert!(snapshots.borrow().port_forwards["test:fast"].dnat_installed);
+        // The first reply must not be mistaken for the configured primary.
+        assert!(!state.read().await.port_forward.active);
+        assert!(!snapshots.borrow().port_forward.dnat_installed);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            snapshots
+                .wait_for(|s| s.port_forwards["test:fast"].phase == PortForwardPhase::LeaseLost),
+        )
+        .await
+        .expect("the pending renewal must not extend the old grant")
+        .unwrap();
+        assert!(!state.read().await.port_forward.active);
+
+        assert!(!state.read().await.port_forwards["test:fast"].active);
+        // Removal interrupts the pending requests without waiting for retries.
+        state.write().await.clients.clear();
+        enforcement
+            .reconcile_clients(&BTreeMap::new(), true)
+            .await
+            .unwrap();
+        notify_port_change(&changes);
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            snapshots.wait_for(|s| s.port_forwards.is_empty()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        task.abort();
     }
 
     #[tokio::test]

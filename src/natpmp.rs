@@ -41,7 +41,7 @@ pub struct Mapping {
 
 #[derive(Clone, Debug)]
 pub struct Client {
-    gateway: Ipv4Addr,
+    gateway: std::net::SocketAddr,
     initial_timeout: Duration,
     interface: Option<String>,
 }
@@ -49,9 +49,18 @@ pub struct Client {
 impl Client {
     pub fn new(gateway: Ipv4Addr) -> Self {
         Self {
-            gateway,
+            gateway: (gateway, NAT_PMP_PORT).into(),
             initial_timeout: Duration::from_millis(250),
             interface: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn loopback(gateway: std::net::SocketAddr) -> Self {
+        assert!(gateway.ip().is_loopback());
+        Self {
+            gateway,
+            ..Self::new(Ipv4Addr::LOCALHOST)
         }
     }
 
@@ -90,11 +99,7 @@ impl Client {
     }
 
     async fn rpc(&self, request: &[u8], expected_size: usize) -> Result<Vec<u8>, Error> {
-        let socket = crate::tunnel_socket::udp(
-            (self.gateway, NAT_PMP_PORT).into(),
-            self.interface.as_deref(),
-        )
-        .await?;
+        let socket = crate::tunnel_socket::udp(self.gateway, self.interface.as_deref()).await?;
         let mut response = [0_u8; 16];
         let mut wait = self.initial_timeout;
         let bytes = loop {
