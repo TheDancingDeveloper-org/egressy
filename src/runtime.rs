@@ -364,10 +364,10 @@ pub async fn run(
         publisher
             .observe(
                 "dns.listener",
-                CheckStatus::Healthy,
+                CheckStatus::Pending,
                 Impact::Critical,
-                "dns.listener_started",
-                "UDP and TCP DNS listeners started",
+                "dns.listener_starting",
+                "Waiting for the UDP and TCP DNS listeners to bind",
                 None,
                 None,
             )
