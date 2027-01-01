@@ -39,4 +39,5 @@ url = "2.5"
 zeroize = { version = "1.8", features = ["derive"] }
 
 [dev-dependencies]
+tokio = { version = "1.48", features = ["test-util"] }
 tempfile = "3.23"
