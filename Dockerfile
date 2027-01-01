@@ -9,7 +9,7 @@ RUN cargo build --locked --release --bins
 
 # Alpine 3.23 openresolv rejects Docker's managed /etc/resolv.conf during
 # wg-quick startup. Keep the known-good runtime while compiling with Rust 1.101.
-FROM alpine:3.22
+FROM alpine:3.25
 RUN apk add --no-cache ca-certificates curl iproute2 nftables openssl wireguard-tools openresolv \
     && addgroup -S egressy \
     && adduser -S -G egressy egressy
