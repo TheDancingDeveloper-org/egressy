@@ -757,11 +757,15 @@ impl Config {
                 bail!("network.ipv6.gateway_ip must be a routable unicast address");
             }
         }
-        if self.port_forwarding.backend == PortForwardingBackend::NatPmp
-            && self.port_forwarding.refresh_seconds
+        if self.port_forwarding.backend == PortForwardingBackend::NatPmp {
+            if self.port_forwarding.refresh_seconds == 0 {
+                bail!("port_forwarding.refresh_seconds must be greater than zero");
+            }
+            if self.port_forwarding.refresh_seconds
                 >= u64::from(self.port_forwarding.lifetime_seconds)
-        {
-            bail!("port_forwarding.refresh_seconds must be shorter than port_forwarding.lifetime_seconds");
+            {
+                bail!("port_forwarding.refresh_seconds must be shorter than port_forwarding.lifetime_seconds");
+            }
         }
         if self.port_forwarding.max_leases == 0 || self.port_forwarding.max_leases > 5 {
             bail!("port_forwarding.max_leases must be between 1 and 5");
@@ -1537,5 +1541,17 @@ mod tests {
         )
         .unwrap();
         assert!(arbitrary.validate().is_err());
+    }
+
+    #[test]
+    fn nat_pmp_refresh_must_be_positive_and_precede_expiry() {
+        let mut config: Config = serde_yaml::from_str("{}").unwrap();
+        config.port_forwarding.backend = PortForwardingBackend::NatPmp;
+        config.port_forwarding.refresh_seconds = 0;
+        assert!(config.validate().is_err());
+        config.port_forwarding.refresh_seconds = 45;
+        config.validate().unwrap();
+        config.port_forwarding.refresh_seconds = u64::from(config.port_forwarding.lifetime_seconds);
+        assert!(config.validate().is_err());
     }
 }
