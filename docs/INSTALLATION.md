@@ -21,7 +21,7 @@ To build locally:
 docker build --pull -t egressy:local .
 ```
 
-To compile without Docker, install Rust 1.97, a C compiler, OpenSSL development
+To compile without Docker, install Rust 1.101, a C compiler, OpenSSL development
 files, nftables, iproute2, WireGuard tools, and openresolv, then run:
 
 ```sh
